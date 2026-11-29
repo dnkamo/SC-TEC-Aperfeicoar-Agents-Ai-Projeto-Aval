@@ -28,10 +28,11 @@ class IncluirCreditosInput(BaseModel):
     quantidade: int = Field(
         ...,
         gt=0,
-        description="Quantidade positiva (maior que zero) de créditos de API a serem adicionados.",
+        le=3000,
+        description="Quantidade positiva de créditos extras (entre 1 e o limite máximo de 3.000 por operação).",
     )
     motivo: str = Field(
         ...,
         min_length=3,
-        description="Justificativa clara e objetiva (mínimo 3 caracteres) para a inclusão dos créditos.",
+        description="Justificativa clara e objetiva (mínimo 3 caracteres) para auditoria da inclusão.",
     )
