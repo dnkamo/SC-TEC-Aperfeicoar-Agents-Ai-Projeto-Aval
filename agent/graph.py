@@ -1,5 +1,7 @@
+from typing import Any
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
+from langchain_core.messages import HumanMessage
 
 from agent.nodes import MAX_INTERNAL_STEPS, agent_node, tools_node, validate_rules_node
 from agent.state import AgentState
@@ -46,14 +48,51 @@ def create_graph():
 agent_graph = create_graph()
 
 
-def run_agent(user_message: str, thread_id: str, recursion_limit: int = DEFAULT_RECURSION_LIMIT) -> str:
-    """Executa o grafo com limite de recursão explícito e persistência de thread."""
+def run_agent(
+    user_message: str,
+    thread_id: str,
+    recursion_limit: int = DEFAULT_RECURSION_LIMIT,
+) -> dict[str, Any]:
+    """Executa o grafo com limite de recursão explícito e retorna dados auditáveis."""
     config = {
         "configurable": {"thread_id": thread_id},
         "recursion_limit": recursion_limit,
     }
-    result = agent_graph.invoke(
-        {"messages": [("user", user_message)]},
-        config=config,
-    )
-    return result["messages"][-1].content
+    
+    # Reinicia flags por turno para evitar contaminação caso o mesmo thread_id seja usado
+    initial_input = {
+        "messages": [HumanMessage(content=user_message)],
+        "acoes_executadas": [],
+        "bloqueado": False,
+        "erro": False,
+    }
+    
+    result = agent_graph.invoke(initial_input, config=config)
+
+    # 1. Resposta final
+    resposta = result["messages"][-1].content
+
+    # 2. Ações executadas (lê do estado ou extrai dos tool_calls do turno atual como fallback)
+    acoes = list(result.get("acoes_executadas") or [])
+    if not acoes:
+        for msg in result["messages"]:
+            if getattr(msg, "tool_calls", None):
+                for tc in msg.tool_calls:
+                    acoes.append(f"{tc['name']}({tc.get('args', {})})")
+
+    # 3. Classificação determinística do status
+    status_estado = result.get("status")
+    if status_estado in ("sucesso", "bloqueado_regra_negocio", "erro"):
+        status = status_estado
+    elif result.get("erro") or result.get("has_error"):
+        status = "erro"
+    elif result.get("bloqueado") or result.get("rule_blocked") or result.get("bloqueado_regra_negocio"):
+        status = "bloqueado_regra_negocio"
+    else:
+        status = "sucesso"
+
+    return {
+        "resposta": resposta,
+        "acoes_executadas": acoes,
+        "status": status,
+    }

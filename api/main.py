@@ -1,58 +1,86 @@
 import uuid
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from typing import Literal
+
+from fastapi import FastAPI
 from langgraph.errors import GraphRecursionError
+from pydantic import BaseModel, Field
 
 from agent.graph import DEFAULT_RECURSION_LIMIT, run_agent
 
 app = FastAPI(
-    title="Assistente Operacional de CS B2B - API do Agente",
-    description="API conversacional baseada em LangGraph para consulta de clientes/assinaturas e inclusão segura de créditos.",
+    title="Agente CS - Gestão de Créditos SaaS",
+    description="Microserviço de suporte ao analista de Customer Success com guardrails de negócio.",
     version="1.0.0",
 )
 
 
-class ChatRequest(BaseModel):
-    message: str = Field(
+class ExecutarRequest(BaseModel):
+    mensagem: str = Field(
         ...,
         min_length=1,
-        description="Mensagem ou solicitação do analista de Customer Success.",
-        examples=["Quais empresas estão cadastradas na base?"],
+        description="Solicitação do analista de CS em linguagem natural.",
+        examples=["Adicione 1500 créditos para a empresa Tech Soluções"],
     )
     thread_id: str | None = Field(
         default=None,
-        description="Identificador da sessão/conversa para manter memória multi-turno. Se omitido, será gerado automaticamente.",
-        examples=["sessao-cs-001"],
+        description="Identificador opcional da sessão. Se omitido, um novo UUID é gerado.",
     )
 
 
-class ChatResponse(BaseModel):
-    thread_id: str = Field(..., description="Identificador da conversa utilizado nesta interação.")
-    response: str = Field(..., description="Resposta gerada pelo Assistente Operacional de CS.")
+class ExecutarResponse(BaseModel):
+    resposta: str = Field(
+        ...,
+        description="Mensagem final humanizada ao analista de CS.",
+    )
+    acoes_executadas: list[str] = Field(
+        default_factory=list,
+        description="Lista auditável das tools chamadas e decisões tomadas.",
+    )
+    status: Literal["sucesso", "bloqueado_regra_negocio", "erro"] = Field(
+        ...,
+        description="Indicador claro do desfecho da execução.",
+    )
+    thread_id: str = Field(
+        ...,
+        description="Identificador da thread utilizada na execução.",
+    )
 
 
-@app.get("/health", tags=["Operação"])
-def health_check() -> dict:
-    return {"status": "ok", "service": "cs-b2b-agent"}
+@app.get("/health", tags=["Monitoramento"])
+def health_check() -> dict[str, str]:
+    """Verificação rápida de disponibilidade do serviço."""
+    return {"status": "ok"}
 
 
-@app.post("/chat", response_model=ChatResponse, tags=["Agente"])
-def chat_endpoint(payload: ChatRequest) -> ChatResponse:
-    session_id = (payload.thread_id or "").strip() or str(uuid.uuid4())
+@app.post("/agente/executar", response_model=ExecutarResponse, tags=["Agente"])
+def executar_agente(payload: ExecutarRequest) -> ExecutarResponse:
+    """Executa o fluxo do agente LangGraph com validação de regras de negócio."""
+    thread_id = (payload.thread_id or "").strip() or str(uuid.uuid4())
+
     try:
-        answer = run_agent(
-            user_message=payload.message,
-            thread_id=session_id,
+        resultado = run_agent(
+            user_message=payload.mensagem,
+            thread_id=thread_id,
             recursion_limit=DEFAULT_RECURSION_LIMIT,
         )
-        return ChatResponse(thread_id=session_id, response=answer)
+        return ExecutarResponse(
+            resposta=resultado["resposta"],
+            acoes_executadas=resultado["acoes_executadas"],
+            status=resultado["status"],
+            thread_id=thread_id,
+        )
+
     except GraphRecursionError:
-        raise HTTPException(
-            status_code=422,
-            detail="Limite máximo de iterações atingido durante o processamento. Reformule a solicitação com mais detalhes.",
+        return ExecutarResponse(
+            resposta="A solicitação excedeu o limite máximo de passos permitidos e foi interrompida por segurança.",
+            acoes_executadas=["limite_recursao_atingido"],
+            status="erro",
+            thread_id=thread_id,
         )
     except Exception as exc:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Erro interno ao processar a solicitação no agente: {exc}",
+        return ExecutarResponse(
+            resposta=f"Ocorreu uma falha técnica ao processar a solicitação: {str(exc)}",
+            acoes_executadas=[],
+            status="erro",
+            thread_id=thread_id,
         )
