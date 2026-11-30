@@ -145,7 +145,7 @@ Conteúdo esperado no `.env`:
 ```env
 API_KEY=sua_chave_aqui
 LLM_MODEL=openai/gpt-oss-120b
-SAAS_API_BASE_URL=http://localhost:8001
+SAAS_API_BASE_URL=http://localhost:8002
 SAAS_API_TIMEOUT=10
 MAX_CREDITS_PER_OPERATION=3000
 AGENT_RECURSION_LIMIT=12
