@@ -72,13 +72,45 @@ def run_agent(
     acoes = list(result.get("acoes_executadas") or [])
     status = result.get("status", "sucesso")
 
-    # Se o guardrail do prompt bloqueou direto sem acionar tools (ex: >3000 créditos ou prompt injection)
-    if status == "sucesso" and not acoes:
+    # Verifica se o agente bloqueou uma solicitação por regra de negócio na resposta final
+    # (ex.: teto de >3.000 créditos barrado pelo prompt antes de chamar adicionar_creditos)
+    if status == "sucesso":
         texto_lower = resposta.lower()
-        termos_bloqueio = ("3.000", "3000", "não é possível", "não posso", "bloquead", "regra", "inativa", "cancelada")
-        if any(t in texto_lower for t in termos_bloqueio):
+        msg_usuario_lower = user_message.lower()
+
+        escreveu_creditos = any("incluir_creditos_assinatura" in a for a in acoes)
+        pediu_adicao = any(
+            verbo in msg_usuario_lower
+            for verbo in ("adicion", "conced", "credit", "inser", "inclu", "coloc", "bônus", "bonus")
+        )
+
+        termos_bloqueio_ou_pendencia = (
+            "3.000",
+            "3000",
+            "não é possível",
+            "não posso",
+            "não consigo",
+            "bloquead",
+            "recusad",
+            "limite máximo",
+            "regra de negócio",
+            "inativa",
+            "cancelada",
+            "inadimplente",
+            "motivo",
+            "justificativa",
+            "razão",
+            "razao",
+            "informe",
+            "preciso saber",
+        )
+
+        if not escreveu_creditos and (
+            any(t in texto_lower for t in termos_bloqueio_ou_pendencia)
+            or pediu_adicao
+        ):
             status = "bloqueado_regra_negocio"
-            acoes.append("guardrail_prompt: solicitacao_recusada_preventivamente")
+            acoes.append("guardrail_prompt: operacao_nao_concluida_ou_aguardando_requisito")
 
     return {
         "resposta": resposta,

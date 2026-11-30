@@ -1,6 +1,7 @@
 import json
-from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_groq import ChatGroq
+from groq import BadRequestError
 from langgraph.prebuilt import ToolNode
 
 from agent.config import API_KEY, LLM_MODEL
@@ -15,8 +16,9 @@ def _build_llm():
         api_key=API_KEY,
         model=LLM_MODEL,
         temperature=0.0,
+        max_retries=2,
     )
-    return llm.bind_tools(TOOLS_PERMITIDAS)
+    return llm.bind_tools(TOOLS_PERMITIDAS, parallel_tool_calls=False)
 
 
 llm_with_tools = _build_llm()
@@ -43,7 +45,22 @@ def agent_node(state: dict) -> dict:
     if state.get("validation_notes"):
         messages.append(SystemMessage(content=f"Nota de validação interna: {state['validation_notes']}"))
 
-    response = llm_with_tools.invoke(messages)
+    try:
+        response = llm_with_tools.invoke(messages)
+    except BadRequestError as exc:
+        err_str = str(exc)
+        if "output_parse_failed" in err_str or "tool_use_failed" in err_str:
+            retry_messages = messages + [
+                HumanMessage(
+                    content=(
+                        "IMPORTANTE: Execute a ferramenta diretamente sem texto extra e usando o nome EXATO "
+                        "sem acentos (ex: buscar_empresas, consultar_assinaturas_empresa, incluir_creditos_assinatura)."
+                    )
+                )
+            ]
+            response = llm_with_tools.invoke(retry_messages)
+        else:
+            raise
 
     # Registra intenção de chamada de tools na auditoria
     acoes: list[str] = []
