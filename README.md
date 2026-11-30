@@ -1,12 +1,16 @@
 # Agente de Customer Success — Gestão de Créditos SaaS
 
-Microserviço de suporte operacional para analistas de Customer Success (CS), construído com **LangGraph**, **FastAPI** e **Pydantic**, projetado para consultar empresas, validar assinaturas e conceder créditos bônus com **dupla camada de guardrails** (prompt + código determinístico).
+## 1. Nome e Objetivo do Agente
+
+**Agente CS — Gestão de Créditos SaaS** é um assistente operacional desenvolvido para apoiar analistas de Customer Success (CS) no atendimento a clientes da plataforma SaaS. Seu objetivo é automatizar de forma segura a **consulta de empresas**, a **verificação de assinaturas e saldos** e a **inclusão de créditos bônus** por meio de linguagem natural, garantindo conformidade estrita com as regras de negócio da operação, construído com **LangGraph**, **FastAPI** e **Pydantic**
 
 ---
 
-## Arquitetura do Sistema
+## 2. Arquitetura e Fluxo no LangGraph
 
-O agente segue uma máquina de estados determinística (**LangGraph StateGraph**) exposta via **FastAPI**. Nenhuma operação de escrita é executada sem antes passar pela busca da empresa, validação do status da assinatura e verificação rígida dos limites operacionais.
+A orquestração do agente foi implementada com **LangGraph (`StateGraph`)** e persistência em memória (`MemorySaver`), exposta como um microserviço REST via **FastAPI**.
+
+### Diagrama de Arquitetura
 
 ```mermaid
 flowchart TD
@@ -14,14 +18,14 @@ flowchart TD
     API -->|thread_id + recursion_limit| Grafo[LangGraph StateGraph]
 
     subgraph Core [Orquestração e Guardrails - agent/]
-        Grafo --> AgentNode[agent_node<br/>LLM Groq + Anti-Prompt Injection]
-        AgentNode -->|tool_calls| ToolsNode[tools_node<br/>ToolNode]
+        Grafo --> AgentNode[agent_node<br/>LLM Groq + System Prompt]
+        AgentNode -->|Possui tool_calls| ToolsNode[tools_node<br/>ToolNode]
+        AgentNode -->|Sem tool_calls| Fim([Resposta Final])
         ToolsNode -->|ToolMessages| ValidateNode[validate_rules_node<br/>Guardrails Determinísticos]
         ValidateNode -->|validation_notes| AgentNode
-        AgentNode -->|Resposta Final| Fim([Saída Auditável])
     end
 
-    subgraph Tools [Camada de Integração - agent/tools.py]
+    subgraph Tools [Ferramentas Integradas - agent/tools.py]
         ToolsNode --> T1[buscar_empresas<br/>Fuzzy Matching - RapidFuzz]
         ToolsNode --> T2[consultar_assinaturas_empresa]
         ToolsNode --> T3[incluir_creditos_assinatura<br/>Trava 1 <= qtd <= 3000]
@@ -32,6 +36,26 @@ flowchart TD
     API -->|JSON: resposta, acoes_executadas, status, thread_id| Cliente
 ```
 
+### Componentes do Grafo e API
+* **Estado (`AgentState` em `agent/state.py`):** Estrutura tipada que mantém o histórico de mensagens (`messages` via `add_messages`), o contador de iterações (`step_count`), notas internas de validação (`validation_notes`), a trilha auditável de execução (`acoes_executadas`) e o indicador de desfecho (`status`: `sucesso`, `bloqueado_regra_negocio` ou `erro`).
+* **Nós (`agent/nodes.py`):**
+  * `agent_node`: Invoca o modelo via Groq com instruções de sistema blindadas, controla o limite interno de passos (`MAX_INTERNAL_STEPS`) e aplica fallback automático contra falhas de *parsing* de ferramentas (`BadRequestError`).
+  * `tools_node`: Executa as ferramentas solicitadas pelo modelo utilizando `ToolNode`.
+  * `validate_rules_node`: Nó determinístico executado após cada chamada de ferramenta; inspeciona as `ToolMessages` para validar existência/ambiguidade de empresas, status da assinatura e limites de crédito, injetando `validation_notes` e atualizando o `status` de auditoria.
+* **Transições Condicionais (`agent/graph.py`):**
+  * `START` → `agent_node`
+  * `agent_node` → `tools_node` (condicional via `tools_condition`, quando há `tool_calls` pendentes) ou `END` (quando a resposta final está pronta).
+  * `tools_node` → `validate_rules_node` → `agent_node` (ciclo controlado pelo `recursion_limit` explícito).
+* **Ferramentas Integradas (`agent/tools.py`):**
+  1. `buscar_empresas`: Consulta empresas por nome (com normalização de acentos e *fuzzy matching* via `rapidfuzz`) ou CNPJ exato.
+  2. `consultar_assinaturas_empresa`: Obtém assinaturas, planos, status (`ATIVA`, cancelada, inadimplente) e saldo atual de créditos.
+  3. `incluir_creditos_assinatura`: Realiza o `POST` de créditos na assinatura validando o intervalo permitido (`1` a `3.000`) e o motivo obrigatório.
+* **Exposição via FastAPI (`api/main.py`):**
+  * `POST /agente/executar`: Recebe `{"mensagem": "...", "thread_id": "..."}` e devolve JSON estruturado (`resposta`, `acoes_executadas`, `status`, `thread_id`), documentado interativamente em `/docs`.
+  * `GET /health`: Endpoint de *health check* para monitoramento da disponibilidade do serviço.
+
+---
+
 ### Regras de Negócio e Segurança (Guardrails)
 * **Teto operacional por operação:** Concessão estritamente limitada a valores entre `1` e `3.000` créditos (`MAX_CREDITOS_OPERACAO=3000`), validada no prompt, no nó determinístico (`validate_rules_node`) e nos contratos Pydantic (`Field(gt=0, le=3000)`).
 * **Elegibilidade de assinatura:** Apenas empresas com assinatura no status **`ATIVA`** podem receber créditos; assinaturas canceladas ou inadimplentes são bloqueadas.
@@ -41,7 +65,23 @@ flowchart TD
 
 ---
 
-## Estrutura do Projeto
+## 3. Limites e Riscos do Agente
+
+### Ações Fora de Escopo (Não Permitidas)
+O agente é restrito exclusivamente à consulta de empresas/assinaturas e à concessão de créditos bônus. Estão **estritamente fora de escopo** e são recusadas:
+* Alteração, upgrade, downgrade ou cancelamento de planos de assinatura;
+* Exclusão, bloqueio ou alteração de dados cadastrais de empresas ou usuários;
+* Estorno/remoção de créditos ou operações financeiras e de cobrança.
+
+### Guardrails Operacionais e Tratamento de Falhas/Ambiguidades
+* **Teto de 3.000 créditos por operação:** Valores acima de `3.000` ou menores/iguais a `0` são bloqueados em três camadas: no prompt do sistema, na validação Pydantic (`Field(gt=0, le=3000)`) e na trava determinística dentro da tool `incluir_creditos_assinatura`.
+* **Elegibilidade de assinatura e justificativa:** Créditos só são concedidos a assinaturas com status **`ATIVA`** e mediante justificativa informada pelo analista.
+* **Ambiguidade e empresas inexistentes:** Quando a busca aproximada (`rapidfuzz`) encontra mais de uma empresa compatível, o agente interrompe a escrita e solicita que o analista escolha o ID/CNPJ correto. Se nenhuma empresa for encontrada, a operação é bloqueada com orientação clara.
+* **Falhas externas e segurança:** Erros HTTP (`404`, `500`), timeouts (`httpx.TimeoutException`), indisponibilidade da `api-saas` e estouro de `recursion_limit` são capturados e convertidos em respostas JSON padronizadas com `"status": "erro"`. Tentativas de *Prompt Injection* para ignorar regras são neutralizadas pelo prompt e pelas travas em código.
+
+---
+
+## 4. Estrutura do Projeto
 
 ```text
 ├── agent/
@@ -61,21 +101,28 @@ flowchart TD
 
 ---
 
-## Passo a Passo de Instalação e Execução
+## 5. Passo a Passo de Instalação e Execução
 
-### 1. Pré-requisitos
+### 5.1 Pré-requisitos
 * Python **3.11+**
 * Docker e Docker Compose (para executar a `api-saas`)
-* Chave de API da **Groq** (`GROQ_API_KEY`)
+* Chave de API de sua escolha (`API_KEY`)
 
-### 2. Subir a API SaaS (Infraestrutura Base)
-No diretório do repositório `api-saas`, inicie os containers:
+### 5.2 Subir a API SaaS (Infraestrutura Base)
+No diretório do repositório `api-saas`, suba os containers fazendo o build da imagem:
 ```bash
-docker compose up -d
+docker compose up --build
 ```
+Confirme com `docker ps` que os **2 containers** (banco de dados e API SaaS) estão em execução, e acesse o Swagger da `api-saas` em `http://localhost:8002/docs`.
+
+> **Observação importante (Windows / Troubleshooting):**
+> 1. **Quebra de linha no `entrypoint.sh`:** Ao clonar a `api-saas` no Windows, o Git pode converter o arquivo `entrypoint.sh` para `CRLF`, fazendo com que apenas 1 container suba no `docker ps`. Caso isso ocorra, altere a sequência de fim de linha do arquivo `entrypoint.sh` de **`CRLF` para `LF`** (no canto inferior direito do VS Code) e execute `docker compose up -d --build` novamente.
+> 2. **Conflito de portas (`8000` vs `8002`):** A `api-saas` foi configurada para responder na porta **`8002`** (`http://localhost:8002/docs`), deixando a porta **`8000`** livre para a API FastAPI do agente.
+
+
 Verifique se a documentação da `api-saas` está acessível em `http://localhost:8002/docs`.
 
-### 3. Configurar o Ambiente do Agente
+### 5.3 Configurar o Ambiente do Agente
 Clone este repositório, crie um ambiente virtual e instale as dependências:
 ```bash
 python -m venv .venv
@@ -88,7 +135,7 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 4. Configurar Variáveis de Ambiente
+### 5.4 Configurar Variáveis de Ambiente
 Copie o arquivo `.env.example` para `.env` e preencha sua chave de API:
 ```bash
 cp .env.example .env
@@ -104,16 +151,16 @@ MAX_CREDITS_PER_OPERATION=3000
 AGENT_RECURSION_LIMIT=12
 ```
 
-### 5. Iniciar a API do Agente
+### 5.5 Iniciar a API do Agente
 ```bash
 uvicorn api.main:app --reload --port 8000
 ```
 * **Swagger UI (Documentação interativa):** `http://localhost:8000/docs`
-* **Health Check:** `http://localhost:8000/health`
+* **Health Check (`GET /health`):** `http://localhost:8000/health`
 
 ---
 
-## Evidências dos 4 Cenários Obrigatórios
+## 6. Evidências dos 4 Cenários Obrigatórios
 
 ### Cenário 1: Fluxo Feliz (Empresa Ativa + Créditos ≤ 3.000 + Motivo)
 
