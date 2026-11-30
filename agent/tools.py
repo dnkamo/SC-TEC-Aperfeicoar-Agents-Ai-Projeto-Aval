@@ -73,7 +73,7 @@ def buscar_empresas(nome: str | None = None, cnpj: str | None = None) -> list[di
         return [{"erro": f"Falha de conexão com a API SaaS: {exc}"}]
 
     if not empresas:
-        return []
+        return [{"aviso": f"Nenhuma empresa encontrada para '{termo_nome or termo_cnpj}'."}]
 
     if termo_nome:
         termo_norm = _normalizar_texto(termo_nome)
@@ -90,8 +90,11 @@ def buscar_empresas(nome: str | None = None, cnpj: str | None = None) -> list[di
             if score >= FUZZY_SCORE_THRESHOLD:
                 ranqueadas.append((score, emp))
 
-        ranqueadas.sort(key=lambda item: item, reverse=True)
+        ranqueadas.sort(key=lambda item: item[0], reverse=True)
         empresas = [emp for _, emp in ranqueadas]
+
+        if not empresas:
+            return [{"aviso": f"Nenhuma empresa semelhante a '{termo_nome}' foi encontrada."}]
 
     return empresas
 
