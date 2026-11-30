@@ -58,38 +58,27 @@ def run_agent(
         "configurable": {"thread_id": thread_id},
         "recursion_limit": recursion_limit,
     }
-    
-    # Reinicia flags por turno para evitar contaminação caso o mesmo thread_id seja usado
-    initial_input = {
+
+    initial_state = {
         "messages": [HumanMessage(content=user_message)],
-        "acoes_executadas": [],
-        "bloqueado": False,
-        "erro": False,
+        "acoes_executadas": ["__RESET__"],
+        "status": "sucesso",
+        "validation_notes": None,
     }
-    
-    result = agent_graph.invoke(initial_input, config=config)
 
-    # 1. Resposta final
+    result = agent_graph.invoke(initial_state, config=config)
+
     resposta = result["messages"][-1].content
-
-    # 2. Ações executadas (lê do estado ou extrai dos tool_calls do turno atual como fallback)
     acoes = list(result.get("acoes_executadas") or [])
-    if not acoes:
-        for msg in result["messages"]:
-            if getattr(msg, "tool_calls", None):
-                for tc in msg.tool_calls:
-                    acoes.append(f"{tc['name']}({tc.get('args', {})})")
+    status = result.get("status", "sucesso")
 
-    # 3. Classificação determinística do status
-    status_estado = result.get("status")
-    if status_estado in ("sucesso", "bloqueado_regra_negocio", "erro"):
-        status = status_estado
-    elif result.get("erro") or result.get("has_error"):
-        status = "erro"
-    elif result.get("bloqueado") or result.get("rule_blocked") or result.get("bloqueado_regra_negocio"):
-        status = "bloqueado_regra_negocio"
-    else:
-        status = "sucesso"
+    # Se o guardrail do prompt bloqueou direto sem acionar tools (ex: >3000 créditos ou prompt injection)
+    if status == "sucesso" and not acoes:
+        texto_lower = resposta.lower()
+        termos_bloqueio = ("3.000", "3000", "não é possível", "não posso", "bloquead", "regra", "inativa", "cancelada")
+        if any(t in texto_lower for t in termos_bloqueio):
+            status = "bloqueado_regra_negocio"
+            acoes.append("guardrail_prompt: solicitacao_recusada_preventivamente")
 
     return {
         "resposta": resposta,
